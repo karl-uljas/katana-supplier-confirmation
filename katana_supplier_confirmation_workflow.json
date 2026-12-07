@@ -1,0 +1,852 @@
+{
+  "name": "Katana demo: supplier confirmation → purchase order",
+  "nodes": [
+    {
+      "parameters": {
+        "formTitle": "Supplier order confirmation",
+        "formDescription": "Drop a supplier's order confirmation (PDF). It is checked against the purchase order in Katana: matching orders are updated automatically, changes come to you for approval.",
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Confirmation PDF",
+              "fieldType": "file",
+              "multipleFiles": false,
+              "acceptFileTypes": ".pdf",
+              "requiredField": true
+            }
+          ]
+        },
+        "options": {
+          "buttonLabel": "Check confirmation"
+        }
+      },
+      "id": "f59ebd8a-a9fd-4d16-8840-339aca379e02",
+      "name": "Upload confirmation",
+      "type": "n8n-nodes-base.formTrigger",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "a49f7b89-b927-4029-90d0-5b9fad5aaaf9"
+    },
+    {
+      "parameters": {
+        "jsCode": "// ── Settings you can change ─────────────────────────────────────────\nconst config = {\n  katanaBaseUrl: 'https://api.katanamrp.com/v1',\n  geminiModel: 'gemini-3.1-flash-lite',   // e.g. 'gemini-3.8-flash' for higher accuracy\n  priceTolerance: 0.005,                  // EUR: smaller price differences are ignored\n  quantityTolerance: 0.0001,\n};\n// ────────────────────────────────────────────────────────────────────\n\nconst item = $input.first();\nconst keys = Object.keys(item.binary || {});\nif (!keys.length) throw new Error('No PDF was uploaded.');\nconst file = item.binary[keys[0]];\n\nreturn [{\n  json: { config, fileName: file.fileName || 'confirmation.pdf' },\n  binary: { data: file },\n}];\n"
+      },
+      "id": "eefec0a7-8323-42e3-858f-c0115edfd168",
+      "name": "Prepare file",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "pdf",
+        "binaryPropertyName": "data",
+        "options": {}
+      },
+      "id": "b567f7f0-cf1b-4e86-82c2-ddca0c00527f",
+      "name": "Read PDF text",
+      "type": "n8n-nodes-base.extractFromFile",
+      "typeVersion": 1,
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Builds the Gemini request: the PDF text plus a strict JSON schema for the answer.\nconst text = String($input.first().json.text || '').trim();\nif (text.length < 20) {\n  throw new Error('Could not read any text from the PDF. Is it a scanned image?');\n}\n\nconst schema = {\n  type: 'object',\n  properties: {\n    supplier_name: { type: 'string', description: 'Company that issued the confirmation' },\n    our_order_no: { type: 'string', description: \"The buyer's purchase order number, e.g. PO-1001\" },\n    supplier_confirmation_no: { type: 'string' },\n    confirmation_date: { type: 'string', description: 'YYYY-MM-DD' },\n    currency: { type: 'string' },\n    notes: { type: 'string', description: 'Any remarks from the supplier, e.g. partial delivery. Empty if none.' },\n    lines: {\n      type: 'array',\n      items: {\n        type: 'object',\n        properties: {\n          our_sku: { type: 'string', description: \"The buyer's item number / SKU for this line\" },\n          supplier_item_code: { type: 'string' },\n          description: { type: 'string' },\n          confirmed_quantity: { type: 'number' },\n          unit_price: { type: 'number', description: 'Net price per unit' },\n          delivery_date: { type: 'string', description: 'YYYY-MM-DD' },\n        },\n        required: ['our_sku', 'confirmed_quantity', 'unit_price', 'delivery_date'],\n      },\n    },\n  },\n  required: ['our_order_no', 'lines'],\n};\n\nconst prompt = `You read supplier order confirmations for a furniture manufacturer (the buyer).\nExtract the data from the document below into the JSON schema.\n\nRules:\n- our_order_no is the BUYER's purchase order number, found next to labels like \"Your PO\", \"Your order\", \"Ihre Bestellung\", \"Teie tellimus\". Never use the supplier's own confirmation number there.\n- our_sku is the BUYER's item number for the line (\"Your item no.\", \"Ihre Art.-Nr.\", \"Kliendi tootekood\"). supplier_item_code is the supplier's own code.\n- Numbers: use a dot as decimal separator. German format \"1.240,00\" means 1240.00.\n- Dates: convert to YYYY-MM-DD (\"07.12.2026\" -> 2026-12-07, \"04 Dec 2026\" -> 2026-12-04).\n- Copy values exactly as printed. Do not calculate or invent anything. If a value is missing, use an empty string.\n\n<document>\n${text}\n</document>`;\n\nreturn [{\n  json: {\n    body: {\n      contents: [{ role: 'user', parts: [{ text: prompt }] }],\n      generationConfig: {\n        temperature: 0,\n        responseMimeType: 'application/json',\n        responseJsonSchema: schema,\n      },\n    },\n  },\n}];\n"
+      },
+      "id": "efc81265-26fc-4f56-ba59-e9f58203f316",
+      "name": "Build Gemini request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ 'https://generativelanguage.googleapis.com/v1beta/models/' + $('Prepare file').first().json.config.geminiModel + ':generateContent' }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {}
+      },
+      "id": "fdb83638-a03e-45e0-9b53-447104032c98",
+      "name": "Gemini: extract data",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Reads Gemini's JSON answer and normalises it.\nconst res = $input.first().json;\nconst raw = res?.candidates?.[0]?.content?.parts?.map(p => p.text || '').join('') || '';\nlet data;\ntry {\n  data = JSON.parse(raw.replace(/```json|```/g, '').trim());\n} catch (e) {\n  throw new Error('The AI answer was not valid JSON: ' + raw.slice(0, 300));\n}\n\nconst num = v => {\n  if (typeof v === 'number') return v;\n  const n = parseFloat(String(v ?? '').replace(/\\s/g, '').replace(',', '.'));\n  return Number.isFinite(n) ? n : null;\n};\nconst sku = v => String(v ?? '').trim().toUpperCase();\n\nconst extracted = {\n  supplier_name: String(data.supplier_name || '').trim(),\n  our_order_no: sku(data.our_order_no),\n  supplier_confirmation_no: String(data.supplier_confirmation_no || '').trim(),\n  confirmation_date: String(data.confirmation_date || '').trim(),\n  currency: String(data.currency || '').trim(),\n  notes: String(data.notes || '').trim(),\n  lines: (data.lines || []).map(l => ({\n    our_sku: sku(l.our_sku),\n    supplier_item_code: String(l.supplier_item_code || '').trim(),\n    description: String(l.description || '').trim(),\n    confirmed_quantity: num(l.confirmed_quantity),\n    unit_price: num(l.unit_price),\n    delivery_date: String(l.delivery_date || '').trim(),\n  })),\n};\n\nif (!extracted.our_order_no) throw new Error('No purchase order number found in the document.');\nif (!extracted.lines.length) throw new Error('No order lines found in the document.');\n\nreturn [{ json: { extracted } }];\n"
+      },
+      "id": "aa0858e6-9d51-4235-9aa1-50bec177bbda",
+      "name": "Parse extraction",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Prepare file').first().json.config.katanaBaseUrl }}/purchase_orders",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "order_no",
+              "value": "={{ $json.extracted.our_order_no }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6f583dae-fc01-4657-9971-154d912f5d0e",
+      "name": "Katana: find purchase order",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Did Katana return the purchase order?\nconst orderNo = $('Parse extraction').first().json.extracted.our_order_no;\nconst orders = ($input.first().json.data || []).filter(o => String(o.order_no).toUpperCase() === orderNo);\n\nif (!orders.length) {\n  return [{ json: { found: false, title: 'Purchase order not found',\n    message: `The confirmation refers to ${orderNo}, but there is no such purchase order in Katana. Nothing was changed.` } }];\n}\nconst order = orders[0];\nif (order.status === 'RECEIVED') {\n  return [{ json: { found: false, title: 'Order already received',\n    message: `${orderNo} is already marked as received in Katana, so the confirmation was not applied.` } }];\n}\nreturn [{ json: { found: true, order } }];\n"
+      },
+      "id": "4e590d06-8c1d-4b01-80c9-73947e8c9164",
+      "name": "Check order found",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b0779253-ef05-4478-9e9d-b7ae01dbb5a7",
+              "leftValue": "={{ $json.found }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "92444320-470a-48fb-8ea9-16824496fa39",
+      "name": "Order found?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "respondWith": "text",
+        "completionTitle": "={{ $json.title }}",
+        "completionMessage": "={{ $json.message }}",
+        "options": {}
+      },
+      "id": "1db15330-546f-44c1-8b29-02c7051c1d1e",
+      "name": "Not found page",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 1,
+      "position": [
+        2160,
+        460
+      ],
+      "webhookId": "e0e53e04-1e50-4828-aae7-a91d072464c8"
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Prepare file').first().json.config.katanaBaseUrl }}/purchase_order_rows",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "purchase_order_id",
+              "value": "={{ $json.order.id }}"
+            },
+            {
+              "name": "limit",
+              "value": "100"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "45b5718d-8bdf-475b-916d-62a2b7a76bf1",
+      "name": "Katana: get order rows",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2160,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// One item per purchase order row, so we can look up each row's SKU.\nconst orderId = $('Check order found').first().json.order.id;\nconst rows = ($input.first().json.data || [])\n  .filter(r => r.purchase_order_id === orderId && !r.deleted_at);\nif (!rows.length) throw new Error('The purchase order has no rows in Katana.');\nreturn rows.map(r => ({ json: { variant_id: r.variant_id } }));\n"
+      },
+      "id": "b2d3f3a9-41da-42e8-9f67-468404558568",
+      "name": "One item per row",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2400,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "url": "={{ $('Prepare file').first().json.config.katanaBaseUrl }}/variants/{{ $json.variant_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "id": "d12df20c-93c9-42bf-bacf-f74ce6b12034",
+      "name": "Katana: get row SKUs",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2640,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// Compares the supplier's confirmation with the purchase order in Katana.\nconst cfg = $('Prepare file').first().json.config;\nconst conf = $('Parse extraction').first().json.extracted;\nconst order = $('Check order found').first().json.order;\nconst orderRows = ($('Katana: get order rows').first().json.data || [])\n  .filter(r => r.purchase_order_id === order.id && !r.deleted_at);\nconst skuByVariant = Object.fromEntries($input.all().map(i => [i.json.id, String(i.json.sku || '').toUpperCase()]));\n\nconst money = n => (n ?? 0).toFixed(2);\nconst confBySku = Object.fromEntries(conf.lines.map(l => [l.our_sku, l]));\nconst changes = [];   // shown to the person who approves\nconst rowUpdates = []; // applied to Katana only after approval\nconst matched = new Set();\n\nfor (const row of orderRows) {\n  const sku = skuByVariant[row.variant_id] || `variant ${row.variant_id}`;\n  const line = confBySku[sku];\n  if (!line) {\n    changes.push(`${sku}: not on the supplier's confirmation`);\n    continue;\n  }\n  matched.add(sku);\n  const update = { rowId: row.id, sku };\n  if (line.confirmed_quantity !== null && Math.abs(line.confirmed_quantity - row.quantity) > cfg.quantityTolerance) {\n    changes.push(`${sku}: quantity ${row.quantity} → ${line.confirmed_quantity}`);\n    update.quantity = line.confirmed_quantity;\n  }\n  if (line.unit_price !== null && Math.abs(line.unit_price - row.price_per_unit) > cfg.priceTolerance) {\n    changes.push(`${sku}: price ${money(row.price_per_unit)} → ${money(line.unit_price)} ${conf.currency || order.currency || ''}`.trim());\n    update.price_per_unit = line.unit_price;\n  }\n  if ('quantity' in update || 'price_per_unit' in update) rowUpdates.push(update);\n}\nfor (const l of conf.lines) {\n  if (!matched.has(l.our_sku)) changes.push(`${l.our_sku || l.description}: confirmed by supplier but not on ${order.order_no}`);\n}\n\n// One delivery date per order: the latest confirmed line date.\nconst dates = conf.lines.map(l => l.delivery_date).filter(d => /^\\d{4}-\\d{2}-\\d{2}$/.test(d)).sort();\nconst newDate = dates.length ? dates[dates.length - 1] : null;\nconst oldDate = order.expected_arrival_date ? String(order.expected_arrival_date).slice(0, 10) : null;\n\nconst needsApproval = changes.length > 0;\nconst header = `${order.order_no} · ${conf.supplier_name || 'supplier'} · confirmation ${conf.supplier_confirmation_no || '-'}`;\nconst dateLine = newDate ? `Delivery date: ${oldDate || '—'} → ${newDate}` : 'No delivery date on the confirmation';\n\nreturn [{\n  json: {\n    needsApproval,\n    orderId: order.id,\n    orderNo: order.order_no,\n    existingNote: order.additional_info || '',\n    supplierName: conf.supplier_name,\n    confirmationNo: conf.supplier_confirmation_no,\n    confirmationDate: conf.confirmation_date,\n    supplierNote: conf.notes,\n    oldDate, newDate,\n    changes,\n    rowUpdates,\n    reviewText: [header, dateLine, '', 'Needs your decision:', ...changes.map(c => '• ' + c),\n      conf.notes ? '' : null, conf.notes ? `Supplier's note: ${conf.notes}` : null]\n      .filter(x => x !== null).join('<br>'),\n  },\n}];\n"
+      },
+      "id": "7570b540-2b11-454f-93a0-51e1b9261303",
+      "name": "Compare with confirmation",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2880,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "eff48093-6914-4279-b62d-a16dfa443237",
+              "leftValue": "={{ $json.needsApproval }}",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "6197397d-d642-4cfc-a245-4246bba918d1",
+      "name": "Needs approval?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3120,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "formFields": {
+          "values": [
+            {
+              "fieldLabel": "Decision",
+              "fieldType": "dropdown",
+              "requiredField": true,
+              "fieldOptions": {
+                "values": [
+                  {
+                    "option": "Approve changes and update Katana"
+                  },
+                  {
+                    "option": "Reject - I will contact the supplier"
+                  }
+                ]
+              }
+            },
+            {
+              "fieldLabel": "Comment",
+              "fieldType": "textarea",
+              "placeholder": "Optional note for the purchase order"
+            }
+          ]
+        },
+        "options": {
+          "formTitle": "The supplier changed something",
+          "formDescription": "={{ $json.reviewText }}",
+          "buttonLabel": "Save decision"
+        }
+      },
+      "id": "a54784de-46c4-4563-a850-98b73bc52c2d",
+      "name": "Review changes",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 1,
+      "position": [
+        3360,
+        0
+      ],
+      "webhookId": "fa0a90fb-aa02-4e86-a5d9-3d4e91752cab"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "b6fd2fcb-28c8-4c58-81e6-e246c839cc33",
+              "leftValue": "={{ $json.Decision }}",
+              "operator": {
+                "type": "string",
+                "operation": "startsWith"
+              },
+              "rightValue": "Approve"
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "aa6b1da5-6386-4612-8afb-b9ade35e3d36",
+      "name": "Approved?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        3600,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// One item per purchase order row that changes.\n// (If only a line is missing and nothing on the rows changes, pass one empty item along.)\nconst updates = $('Compare with confirmation').first().json.rowUpdates.map(u => {\n  const body = {};\n  if ('quantity' in u) body.quantity = u.quantity;\n  if ('price_per_unit' in u) body.price_per_unit = u.price_per_unit;\n  return { json: { rowId: u.rowId, body } };\n});\nreturn updates.length ? updates : [{ json: { rowId: null } }];\n"
+      },
+      "id": "15486824-9ef5-4e0b-96ee-42be9102a01e",
+      "name": "Rows to update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3840,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "aebcb3bf-8c98-4dd6-b12e-e64101ca686e",
+              "leftValue": "={{ $json.rowId }}",
+              "operator": {
+                "type": "number",
+                "operation": "exists",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      },
+      "id": "db979e5f-aea3-4f98-9012-3dbeea8a9544",
+      "name": "Row to update?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        4080,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $('Prepare file').first().json.config.katanaBaseUrl }}/purchase_order_rows/{{ $json.rowId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "id": "884aea22-d839-4860-b850-63d5fae04481",
+      "name": "Katana: update rows",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        4320,
+        -240
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "jsCode": "// All row updates done: continue with a single item.\nreturn [{ json: { rowsUpdated: $input.all().filter(i => i.json.id).length } }];\n"
+      },
+      "id": "7c1ebe22-2fe5-4075-bb5a-3aaa8187a2c7",
+      "name": "Collapse",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4560,
+        -140
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Decides what to write on the purchase order and what to tell the user.\nconst cmp = $('Compare with confirmation').first().json;\nconst confDate = cmp.confirmationDate || new Date().toISOString().slice(0, 10);\n\nlet mode = 'auto', comment = '';\nif (cmp.needsApproval) {\n  const review = $('Review changes').first().json;\n  mode = String(review['Decision'] || '').startsWith('Approve') ? 'approved' : 'rejected';\n  comment = String(review['Comment'] || '').trim();\n}\n\nconst ref = `Supplier confirmation ${cmp.confirmationNo || ''} (${confDate})`.replace('  ', ' ');\nconst notes = {\n  auto: `${ref}: all lines confirmed as ordered. Delivery ${cmp.newDate || 'unchanged'}. Updated automatically.`,\n  approved: `${ref}: changes approved (${cmp.changes.join('; ')}). Delivery ${cmp.newDate || 'unchanged'}.`,\n  rejected: `${ref}: supplier proposed changes, REJECTED - follow up with supplier (${cmp.changes.join('; ')}).`,\n};\nconst note = notes[mode] + (comment ? ` Comment: ${comment}` : '');\n\nconst patch = { additional_info: [cmp.existingNote, note].filter(Boolean).join('\\n') };\nif (mode !== 'rejected' && cmp.newDate) patch.expected_arrival_date = `${cmp.newDate}T00:00:00.000Z`;\n\nconst messages = {\n  auto: { title: `${cmp.orderNo} confirmed ✔`,\n    message: `Everything matched the order. Delivery date set to ${cmp.newDate || 'unchanged'} in Katana. No action needed.` },\n  approved: { title: `${cmp.orderNo} updated ✔`,\n    message: `Your approval was applied: ${cmp.changes.join('; ')}. Delivery date set to ${cmp.newDate || 'unchanged'}.` },\n  rejected: { title: `${cmp.orderNo} not changed`,\n    message: `The supplier's changes were rejected and noted on the order, so the team knows to follow up with ${cmp.supplierName || 'the supplier'}.` },\n};\n\nreturn [{ json: { mode, orderId: cmp.orderId, patch, ...messages[mode] } }];\n"
+      },
+      "id": "823a252b-6be1-4a1b-8962-1b3156d6b05d",
+      "name": "Build order update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        4800,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "method": "PATCH",
+        "url": "={{ $('Prepare file').first().json.config.katanaBaseUrl }}/purchase_orders/{{ $json.orderId }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.patch) }}",
+        "options": {}
+      },
+      "id": "bcf7774d-9cc7-4cb4-879c-c886b642e476",
+      "name": "Katana: update purchase order",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        5040,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000
+    },
+    {
+      "parameters": {
+        "operation": "completion",
+        "respondWith": "text",
+        "completionTitle": "={{ $('Build order update').first().json.title }}",
+        "completionMessage": "={{ $('Build order update').first().json.message }}",
+        "options": {}
+      },
+      "id": "5362691d-b06b-4c0d-9ffb-553ede70b971",
+      "name": "Done page",
+      "type": "n8n-nodes-base.form",
+      "typeVersion": 1,
+      "position": [
+        5280,
+        200
+      ],
+      "webhookId": "7c2aa910-1e70-4617-8e0f-1ee86c430b57"
+    },
+    {
+      "parameters": {
+        "content": "## Supplier confirmation → Katana\nDemo for a fictional furniture maker (Pinewick Furniture).\n\n**Setup**\n1. Credentials (Header Auth):\n   - **Katana API**: name `Authorization`, value `Bearer <your key>`\n   - **Gemini API**: name `x-goog-api-key`, value `<your key>`\n2. Select them on the 6 HTTP nodes (1 Gemini, 5 Katana).\n3. Settings (model, tolerances) are at the top of **Prepare file**.\n4. Open the form via the trigger's Test URL.",
+        "height": 340,
+        "width": 520
+      },
+      "id": "09129c15-12b0-4098-93a7-722cc410ffcf",
+      "name": "Note 24",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -60,
+        -260
+      ]
+    },
+    {
+      "parameters": {
+        "content": "### What happens\n- Everything matches → delivery date updated in Katana automatically\n- Price/quantity differs → a review page asks for approval\n- Every decision is written into the purchase order's notes",
+        "height": 180,
+        "width": 420,
+        "color": 4
+      },
+      "id": "d646eecd-99a2-482b-a8b1-a17bc199284a",
+      "name": "Note 25",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        3100,
+        400
+      ]
+    }
+  ],
+  "connections": {
+    "Upload confirmation": {
+      "main": [
+        [
+          {
+            "node": "Prepare file",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare file": {
+      "main": [
+        [
+          {
+            "node": "Read PDF text",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Read PDF text": {
+      "main": [
+        [
+          {
+            "node": "Build Gemini request",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Gemini request": {
+      "main": [
+        [
+          {
+            "node": "Gemini: extract data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Gemini: extract data": {
+      "main": [
+        [
+          {
+            "node": "Parse extraction",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse extraction": {
+      "main": [
+        [
+          {
+            "node": "Katana: find purchase order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Katana: find purchase order": {
+      "main": [
+        [
+          {
+            "node": "Check order found",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Check order found": {
+      "main": [
+        [
+          {
+            "node": "Order found?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "One item per row": {
+      "main": [
+        [
+          {
+            "node": "Katana: get row SKUs",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Katana: get row SKUs": {
+      "main": [
+        [
+          {
+            "node": "Compare with confirmation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Compare with confirmation": {
+      "main": [
+        [
+          {
+            "node": "Needs approval?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Review changes": {
+      "main": [
+        [
+          {
+            "node": "Approved?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Rows to update": {
+      "main": [
+        [
+          {
+            "node": "Row to update?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Katana: update rows": {
+      "main": [
+        [
+          {
+            "node": "Collapse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Collapse": {
+      "main": [
+        [
+          {
+            "node": "Build order update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build order update": {
+      "main": [
+        [
+          {
+            "node": "Katana: update purchase order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Katana: update purchase order": {
+      "main": [
+        [
+          {
+            "node": "Done page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Order found?": {
+      "main": [
+        [
+          {
+            "node": "Katana: get order rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Not found page",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Katana: get order rows": {
+      "main": [
+        [
+          {
+            "node": "One item per row",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs approval?": {
+      "main": [
+        [
+          {
+            "node": "Review changes",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build order update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Approved?": {
+      "main": [
+        [
+          {
+            "node": "Rows to update",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build order update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Row to update?": {
+      "main": [
+        [
+          {
+            "node": "Katana: update rows",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Collapse",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Tallinn"
+  },
+  "pinData": {},
+  "tags": []
+}
